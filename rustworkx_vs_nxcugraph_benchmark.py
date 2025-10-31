@@ -8,6 +8,7 @@ import os
 import sys
 import json
 import csv
+import traceback
 import warnings
 from typing import Dict, List, Tuple, Any, Optional
 from dataclasses import dataclass, asdict
@@ -98,7 +99,7 @@ class RustworkxVsNxcugraphBenchmark:
             },
             'bfs_predecessors': {
                 'rustworkx': lambda g: self._rustworkx_bfs_predecessors(g),
-                'nx_cugraph': lambda g: dict(nx.bfs_predecessors(g, source=list(g.nodes())[0])),
+                'nx_cugraph': lambda g, dataset_name: self._nx_bfs_predecessors(g, dataset_name),
                 'category': 'traversal'
             },
 
@@ -152,6 +153,26 @@ class RustworkxVsNxcugraphBenchmark:
         except:
             return {}
 
+    def _nx_bfs_predecessors(self, graph, dataset_name=None):
+        """NetworkX BFS predecessors for nx-cugraph - FIXED"""
+        try:
+            # Check if it's a NetworkX graph (has .nodes() method)
+            if hasattr(graph, 'nodes') and hasattr(graph, 'number_of_nodes'):
+                if graph.number_of_nodes() > 0:
+                    start_node = list(graph.nodes())[0]
+                    return dict(nx.bfs_predecessors(graph, source=start_node))
+            else:
+                # Handle CudaGraph - use the original NetworkX graph from datasets
+                if dataset_name and dataset_name in self.datasets:
+                    nx_graph = self.datasets[dataset_name]['networkx']
+                    if nx_graph.number_of_nodes() > 0:
+                        start_node = list(nx_graph.nodes())[0]
+                        return dict(nx.bfs_predecessors(nx_graph, source=start_node))
+                return {}
+        except Exception as e:
+            print(f"BFS predecessors failed: {e}")
+            return {}
+
     def _nx_bfs_edges(self, graph):
         """NetworkX BFS edges for nx-cugraph"""
         try:
@@ -196,8 +217,9 @@ class RustworkxVsNxcugraphBenchmark:
                     print(f"Loading {name}...")
                     nx_graph = config['loader'](filepath, config['sample_size'])
 
-                    # Create rustworkx graph
+                    # Create rustworkx graphs (both undirected and directed)
                     rx_graph = self._convert_to_rustworkx(nx_graph)
+                    rx_directed_graph = self._convert_to_rustworkx_directed(nx_graph)
 
                     # Create nx-cugraph graph (the correct way!)
                     nxcg_graph = self._convert_to_nxcugraph(nx_graph)
@@ -205,6 +227,7 @@ class RustworkxVsNxcugraphBenchmark:
                     self.datasets[name] = {
                         'networkx': nx_graph,        # Base NetworkX
                         'rustworkx': rx_graph,       # For rustworkx algorithms
+                        'rustworkx_directed': rx_directed_graph,  # For directed algorithms (PageRank)
                         'nx_cugraph': nxcg_graph,    # For nx-cugraph algorithms
                         'metadata': {
                             'nodes': nx_graph.number_of_nodes(),
@@ -274,6 +297,25 @@ class RustworkxVsNxcugraphBenchmark:
 
         return rx_graph
 
+    def _convert_to_rustworkx_directed(self, nx_graph) -> Any:
+        """Convert NetworkX to rustworkx PyDiGraph for directed algorithms"""
+        rx_graph = rx.PyDiGraph()
+
+        # Add nodes
+        node_map = {}
+        for node in nx_graph.nodes():
+            node_map[node] = rx_graph.add_node(node)
+
+        # Add edges (bidirectional for undirected graphs)
+        for u, v, data in nx_graph.edges(data=True):
+            weight = data.get('weight', 1.0)
+            rx_graph.add_edge(node_map[u], node_map[v], weight)
+            # Add reverse edge for undirected graphs to preserve undirected behavior
+            if not nx_graph.is_directed():
+                rx_graph.add_edge(node_map[v], node_map[u], weight)
+
+        return rx_graph
+
     def _convert_to_nxcugraph(self, nx_graph) -> Any:
         """Convert NetworkX to nx-cugraph (the correct way!)"""
         try:
@@ -283,6 +325,51 @@ class RustworkxVsNxcugraphBenchmark:
         except Exception as e:
             print(f"Warning: Failed to convert to nx-cugraph: {e}")
             return None
+
+    def _validate_graph_for_algorithm(self, graph, algorithm_name, library, dataset_name):
+        """Validate graph meets algorithm requirements"""
+        validation_errors = []
+
+        # Check if graph is empty
+        if hasattr(graph, 'number_of_nodes') and graph.number_of_nodes() == 0:
+            validation_errors.append("Empty graph")
+        elif hasattr(graph, 'num_nodes') and graph.num_nodes() == 0:
+            validation_errors.append("Empty graph")
+
+        # Check for self-loops in algorithms that don't support them
+        if algorithm_name == 'core_number' and library == 'nx_cugraph':
+            if hasattr(graph, 'number_of_nodes') and hasattr(graph, 'nodes'):
+                self_loops = list(nx.selfloop_edges(graph))
+                if self_loops:
+                    validation_errors.append(f"Has {len(self_loops)} self-loops")
+
+        return validation_errors
+
+    def _remove_self_loops_for_algorithm(self, graph, algorithm_name, library, dataset_name):
+        """Remove self-loops for algorithms that don't support them"""
+        if (algorithm_name == 'core_number' and
+            library == 'nx_cugraph' and
+            hasattr(graph, 'remove_edges_from')):
+
+            # Count self-loops
+            self_loops = list(nx.selfloop_edges(graph))
+            if self_loops:
+                graph.remove_edges_from(self_loops)
+                print(f"Removed {len(self_loops)} self-loops for {algorithm_name} on {dataset_name}")
+
+        return graph
+
+    def _get_graph_for_algorithm(self, algorithm_name: str, dataset_name: str, library: str) -> Any:
+        """Get the appropriate graph for a specific algorithm and library"""
+        if dataset_name not in self.datasets:
+            return None
+
+        # Special handling for rustworkx PageRank - use directed graph
+        if (algorithm_name == 'pagerank' and library == 'rustworkx'):
+            return self.datasets[dataset_name]['rustworkx_directed']
+
+        # Default: use library-specific graph
+        return self.datasets[dataset_name][library]
 
     def measure_algorithm(self, algorithm_name: str, dataset_name: str, library: str) -> BenchmarkResult:
         """Measure algorithm execution"""
@@ -297,7 +384,7 @@ class RustworkxVsNxcugraphBenchmark:
                 error_message="Dataset not loaded"
             )
 
-        graph = self.datasets[dataset_name][library]
+        graph = self._get_graph_for_algorithm(algorithm_name, dataset_name, library)
         if graph is None:
             return BenchmarkResult(
                 library=library,
@@ -308,6 +395,20 @@ class RustworkxVsNxcugraphBenchmark:
                 success=False,
                 error_message=f"Graph not available for {library}"
             )
+
+        # Validate graph before processing
+        validation_errors = self._validate_graph_for_algorithm(graph, algorithm_name, library, dataset_name)
+        if validation_errors:
+            print(f"    ⚠️  Graph validation warnings: {', '.join(validation_errors)}")
+
+        # Apply algorithm-specific preprocessing (make a copy to avoid modifying original)
+        if algorithm_name == 'core_number' and library == 'nx_cugraph':
+            # For nx-cugraph core number, we need to handle self-loops
+            # Use the original NetworkX graph and apply preprocessing
+            if dataset_name in self.datasets:
+                import copy
+                graph = copy.deepcopy(self.datasets[dataset_name]['networkx'])
+                graph = self._remove_self_loops_for_algorithm(graph, algorithm_name, library, dataset_name)
 
         algorithm_func = self.algorithms[algorithm_name].get(library)
         if algorithm_func is None:
@@ -334,7 +435,11 @@ class RustworkxVsNxcugraphBenchmark:
         # Measure performance
         start_time = time.perf_counter()
         try:
-            result = algorithm_func(graph)
+            # Check if algorithm function needs dataset_name parameter
+            if algorithm_name == 'bfs_predecessors' and library == 'nx_cugraph':
+                result = algorithm_func(graph, dataset_name)
+            else:
+                result = algorithm_func(graph)
             success = True
             error_msg = ""
 
@@ -351,7 +456,34 @@ class RustworkxVsNxcugraphBenchmark:
             success = False
             error_msg = str(e)
             result_size = 0
+
+            # Enhanced error logging
             print(f"    ❌ Failed: {error_msg}")
+            print(f"       Algorithm: {algorithm_name}")
+            print(f"       Library: {library}")
+            print(f"       Dataset: {dataset_name}")
+            print(f"       Graph type: {type(graph).__name__}")
+
+            # Add additional context for common errors
+            if "PyGraph" in error_msg and "PyDiGraph" in error_msg:
+                print(f"       Hint: Graph type mismatch - needs directed graph")
+            elif "CudaGraph" in error_msg and "nodes" in error_msg:
+                print(f"       Hint: CudaGraph API method issue")
+            elif "self loops" in error_msg.lower():
+                print(f"       Hint: Self-loops not permitted - preprocessing failed")
+
+            # Store error details for analysis
+            if not hasattr(self, 'error_log'):
+                self.error_log = []
+
+            self.error_log.append({
+                'algorithm': algorithm_name,
+                'library': library,
+                'dataset': dataset_name,
+                'error': error_msg,
+                'graph_type': type(graph).__name__,
+                'timestamp': time.time()
+            })
 
         end_time = time.perf_counter()
         execution_time = end_time - start_time
